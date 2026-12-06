@@ -148,72 +148,57 @@ class ReplCommandTest(unittest.TestCase):
             out = run_repl([], cfg, path)
             self.assertIn("p/m", out)
 
-    def test_error_from_model_is_printed_and_message_popped(self):
+    def test_error_from_model_is_printed_and_history_rolled_back(self):
         with tempfile.TemporaryDirectory() as d:
             path = Path(d) / "config.json"
             path.write_text(json.dumps(CFG), encoding="utf-8")
             cfg = config_mod.load(path)
             with patch(
-                "chaos.cli.respond", side_effect=[Exception("boom"), Reply(text="ok")]
-            ) as respond_mock:
+                "chaos.agent.chat", side_effect=[Exception("boom"), Reply(text="ok")]
+            ) as chat_mock:
                 out = run_repl(["hi", "again", "/exit"], cfg, path)
             self.assertIn("error: boom", out)
             self.assertIn("ok", out)
-            self.assertEqual(
-                respond_mock.call_args_list[1].args[2], [{"role": "user", "content": "again"}]
-            )
+            second_turn = chat_mock.call_args_list[1].kwargs["messages"]
+            self.assertEqual([m["content"] for m in second_turn if m["role"] == "user"], ["again"])
+            self.assertFalse(any("tool_calls" in m for m in second_turn))
 
     def test_abort_mid_tool_loop_rolls_history_back_to_before_the_user_message(self):
+        call = {
+            "id": "1",
+            "type": "function",
+            "function": {"name": "list_files", "arguments": "{}"},
+        }
         for exc in (RuntimeError("boom"), KeyboardInterrupt()):
             with self.subTest(exc=type(exc).__name__):
                 with tempfile.TemporaryDirectory() as d:
                     path = Path(d) / "config.json"
                     path.write_text(json.dumps(CFG), encoding="utf-8")
                     cfg = config_mod.load(path)
-                    calls = {"n": 0}
-
-                    def flaky(cfg, ref, messages, **kwargs):
-                        calls["n"] += 1
-                        if calls["n"] == 1:
-                            messages.append(
-                                {
-                                    "role": "assistant",
-                                    "content": "",
-                                    "tool_calls": [
-                                        {
-                                            "id": "1",
-                                            "type": "function",
-                                            "function": {"name": "list_files", "arguments": "{}"},
-                                        }
-                                    ],
-                                }
-                            )
-                            messages.append(
-                                {"role": "tool", "tool_call_id": "1", "name": "list_files", "content": "..."}
-                            )
-                            raise exc
-                        return Reply(text="ok")
-
-                    with patch("chaos.cli.respond", side_effect=flaky) as respond_mock:
+                    cfg["workspace_root"] = d
+                    with patch(
+                        "chaos.agent.chat",
+                        side_effect=[Reply(text="", tool_calls=(call,)), exc, Reply(text="ok")],
+                    ) as chat_mock:
                         out = run_repl(["hi", "again", "/exit"], cfg, path)
                     self.assertIn("ok", out)
-                    self.assertEqual(
-                        respond_mock.call_args_list[1].args[2], [{"role": "user", "content": "again"}]
-                    )
+                    second_turn = chat_mock.call_args_list[1].kwargs["messages"]
+                    self.assertEqual([m["content"] for m in second_turn if m["role"] == "user"], ["again"])
+                    self.assertFalse(any("tool_calls" in m for m in second_turn))
 
-    def test_keyboard_interrupt_during_model_call_pops_message(self):
+    def test_keyboard_interrupt_during_model_call_rolls_back_and_recovers(self):
         with tempfile.TemporaryDirectory() as d:
             path = Path(d) / "config.json"
             path.write_text(json.dumps(CFG), encoding="utf-8")
             cfg = config_mod.load(path)
             with patch(
-                "chaos.cli.respond", side_effect=[KeyboardInterrupt(), Reply(text="ok")]
-            ) as respond_mock:
+                "chaos.agent.chat", side_effect=[KeyboardInterrupt(), Reply(text="ok")]
+            ) as chat_mock:
                 out = run_repl(["hi", "again", "/exit"], cfg, path)
             self.assertIn("ok", out)
-            self.assertEqual(
-                respond_mock.call_args_list[1].args[2], [{"role": "user", "content": "again"}]
-            )
+            second_turn = chat_mock.call_args_list[1].kwargs["messages"]
+            self.assertEqual([m["content"] for m in second_turn if m["role"] == "user"], ["again"])
+            self.assertFalse(any("tool_calls" in m for m in second_turn))
 
 
 class ReplAskUserTest(unittest.TestCase):

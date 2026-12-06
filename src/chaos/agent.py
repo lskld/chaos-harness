@@ -59,6 +59,12 @@ def respond(cfg, ref, messages, on_event=None, stream=False):
     The ask_user tool pauses the loop: its handler emits the ask_user event (carrying a
     Future) through on_event and blocks until the listener resolves that Future with
     the user's answer; without on_event the tool returns an error instead of hanging.
+
+    History contract: on success, messages gains the system prompt (once, at index 0)
+    plus this turn's assistant/tool messages, and the final Reply is returned. On any
+    exception or KeyboardInterrupt mid-turn, messages is rolled back to the state before
+    the turn's user message (rollback_turn) and the exception is re-raised — callers
+    never need to patch the history themselves.
     """
     base_url, api_key, model = config_mod.resolve(cfg, ref)
     ctx = _context(cfg)._replace(emit=on_event)
@@ -76,79 +82,83 @@ def respond(cfg, ref, messages, on_event=None, stream=False):
         if on_event is not None:
             on_event(event)
 
-    for _ in range(max_rounds):
-        streamed_fields = []
-        if stream:
-            def on_delta(field, text):
-                streamed_fields.append(field)
-                emit({"type": "delta", "field": field, "text": config_mod.redact(text, ctx.secrets)})
+    try:
+        for _ in range(max_rounds):
+            streamed_fields = []
+            if stream:
+                def on_delta(field, text):
+                    streamed_fields.append(field)
+                    emit({"type": "delta", "field": field, "text": config_mod.redact(text, ctx.secrets)})
 
-            reply = chat_stream(
-                base_url=base_url,
-                api_key=api_key,
-                model=model,
-                messages=messages,
-                tools=tools_mod.schemas(),
-                on_delta=on_delta,
+                reply = chat_stream(
+                    base_url=base_url,
+                    api_key=api_key,
+                    model=model,
+                    messages=messages,
+                    tools=tools_mod.schemas(),
+                    on_delta=on_delta,
+                )
+            else:
+                reply = chat(
+                    base_url=base_url,
+                    api_key=api_key,
+                    model=model,
+                    messages=messages,
+                    tools=tools_mod.schemas(),
+                )
+            reply = reply._replace(
+                text=config_mod.redact(reply.text, ctx.secrets),
+                reasoning=config_mod.redact(reply.reasoning, ctx.secrets),
             )
-        else:
-            reply = chat(
-                base_url=base_url,
-                api_key=api_key,
-                model=model,
-                messages=messages,
-                tools=tools_mod.schemas(),
-            )
-        reply = reply._replace(
-            text=config_mod.redact(reply.text, ctx.secrets),
-            reasoning=config_mod.redact(reply.reasoning, ctx.secrets),
-        )
-        turn_usage = add_usage(turn_usage, reply.usage)
-        round_event = {"type": "round"}
-        if reply.reasoning and "reasoning" not in streamed_fields:
-            round_event["reasoning"] = reply.reasoning
-        if reply.tool_calls and reply.text and "content" not in streamed_fields:
-            round_event["content"] = reply.text
-        if len(round_event) > 1:
-            emit(round_event)
-        if not reply.tool_calls:
-            messages.append({"role": "assistant", "content": reply.text})
-            emit({"type": "reply", "text": reply.text, "usage": dict(turn_usage)})
-            return reply._replace(usage=dict(turn_usage), events=tuple(events))
-        messages.append(
-            {
-                "role": "assistant",
-                "content": reply.text,
-                "tool_calls": [dict(call) for call in reply.tool_calls],
-            }
-        )
-        for call in reply.tool_calls:
-            name = call["function"]["name"]
-            arguments = call["function"]["arguments"]
-            parsed_arguments = _parsed_arguments(arguments)
-            emit({"type": "tool_call", "tool": name, "arguments": parsed_arguments})
-            result = tools_mod.execute(name, arguments, ctx)
-            try:
-                parsed = json.loads(result)
-            except json.JSONDecodeError:
-                parsed = {"ok": False, "error": "unparseable tool result"}
-            event = {
-                "type": "tool_result",
-                "tool": name,
-                "arguments": parsed_arguments,
-                "result": parsed,
-            }
-            events.append(event)
-            emit(event)
+            turn_usage = add_usage(turn_usage, reply.usage)
+            round_event = {"type": "round"}
+            if reply.reasoning and "reasoning" not in streamed_fields:
+                round_event["reasoning"] = reply.reasoning
+            if reply.tool_calls and reply.text and "content" not in streamed_fields:
+                round_event["content"] = reply.text
+            if len(round_event) > 1:
+                emit(round_event)
+            if not reply.tool_calls:
+                messages.append({"role": "assistant", "content": reply.text})
+                emit({"type": "reply", "text": reply.text, "usage": dict(turn_usage)})
+                return reply._replace(usage=dict(turn_usage), events=tuple(events))
             messages.append(
                 {
-                    "role": "tool",
-                    "tool_call_id": call["id"],
-                    "name": name,
-                    "content": f"{UNTRUSTED_TOOL_OUTPUT}\n{result}",
+                    "role": "assistant",
+                    "content": reply.text,
+                    "tool_calls": [dict(call) for call in reply.tool_calls],
                 }
             )
-    limit_text = f"stopped after {max_rounds} tool rounds — ask me to continue"
-    messages.append({"role": "assistant", "content": limit_text})
-    emit({"type": "reply", "text": limit_text, "usage": dict(turn_usage)})
-    return Reply(text=limit_text, usage=dict(turn_usage), events=tuple(events))
+            for call in reply.tool_calls:
+                name = call["function"]["name"]
+                arguments = call["function"]["arguments"]
+                parsed_arguments = _parsed_arguments(arguments)
+                emit({"type": "tool_call", "tool": name, "arguments": parsed_arguments})
+                result = tools_mod.execute(name, arguments, ctx)
+                try:
+                    parsed = json.loads(result)
+                except json.JSONDecodeError:
+                    parsed = {"ok": False, "error": "unparseable tool result"}
+                event = {
+                    "type": "tool_result",
+                    "tool": name,
+                    "arguments": parsed_arguments,
+                    "result": parsed,
+                }
+                events.append(event)
+                emit(event)
+                messages.append(
+                    {
+                        "role": "tool",
+                        "tool_call_id": call["id"],
+                        "name": name,
+                        "content": f"{UNTRUSTED_TOOL_OUTPUT}\n{result}",
+                    }
+                )
+        limit_text = f"stopped after {max_rounds} tool rounds — ask me to continue"
+        messages.append({"role": "assistant", "content": limit_text})
+        emit({"type": "reply", "text": limit_text, "usage": dict(turn_usage)})
+        return Reply(text=limit_text, usage=dict(turn_usage), events=tuple(events))
+    except (Exception, KeyboardInterrupt):
+        rollback_turn(messages)
+        raise

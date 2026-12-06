@@ -15,7 +15,7 @@ from . import commands
 from . import config as config_mod
 from . import tools as tools_mod
 from . import ui
-from .agent import respond, rollback_turn
+from .agent import respond
 
 
 def _hex_color(style_str, default):
@@ -613,6 +613,5 @@ class ChaosApp(App):
     def _fail(self, exc):
         self._set_spinner(False)
         self._release_pending_ask(exc)
-        rollback_turn(self.messages)
         self._log("error", exc)
         self._finish_turn()

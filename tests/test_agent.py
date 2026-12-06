@@ -74,6 +74,43 @@ class RollbackTurnTest(unittest.TestCase):
         self.assertEqual(messages, [{"role": "system", "content": "s"}])
 
 
+class RespondAbortTest(unittest.TestCase):
+    def _tool_call(self):
+        return {
+            "id": "1",
+            "type": "function",
+            "function": {"name": "list_files", "arguments": "{}"},
+        }
+
+    def test_error_after_a_tool_round_rolls_history_back_to_the_pre_turn_state(self):
+        with tempfile.TemporaryDirectory() as d:
+            cfg = {**CFG, "workspace_root": d}
+            messages = [
+                {"role": "user", "content": "one"},
+                {"role": "assistant", "content": "r1"},
+                {"role": "user", "content": "go"},
+            ]
+            calls = [Reply(text="", tool_calls=(self._tool_call(),)), RuntimeError("boom")]
+            with patch("chaos.agent.chat", side_effect=calls):
+                with self.assertRaises(RuntimeError):
+                    respond(cfg, "p/m", messages)
+            self.assertEqual([m["role"] for m in messages], ["system", "user", "assistant"])
+            self.assertEqual(messages[1]["content"], "one")
+            self.assertEqual(messages[2]["content"], "r1")
+            self.assertFalse(any("tool_calls" in m for m in messages))
+
+    def test_keyboard_interrupt_mid_tool_loop_rolls_history_back_and_reraises(self):
+        with tempfile.TemporaryDirectory() as d:
+            cfg = {**CFG, "workspace_root": d}
+            messages = [{"role": "user", "content": "go"}]
+            calls = [Reply(text="", tool_calls=(self._tool_call(),)), KeyboardInterrupt()]
+            with patch("chaos.agent.chat", side_effect=calls):
+                with self.assertRaises(KeyboardInterrupt):
+                    respond(cfg, "p/m", messages)
+            self.assertEqual([m["role"] for m in messages], ["system"])
+            self.assertFalse(any("tool_calls" in m for m in messages))
+
+
 class DeadlinePromptTest(unittest.TestCase):
     def test_prompt_includes_deadline_and_remaining_when_set(self):
         future = (datetime.now().astimezone() + timedelta(hours=2)).isoformat(timespec="seconds")
